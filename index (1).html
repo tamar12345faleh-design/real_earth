@@ -1,0 +1,189 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover,user-scalable=no">
+<title>Real Earth</title>
+<script>window.CESIUM_BASE_URL='https://cdn.jsdelivr.net/npm/cesium@1.130.0/Build/Cesium/';</script>
+<script src="https://cdn.jsdelivr.net/npm/cesium@1.130.0/Build/Cesium/Cesium.js"></script>
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/cesium@1.130.0/Build/Cesium/Widgets/widgets.css">
+<style>
+html,body,#g{margin:0;height:100%;overflow:hidden;background:#000;font:14px system-ui,sans-serif;color:#eef4ff}
+#g{position:fixed;inset:0;touch-action:none}
+button,input{font:inherit;color:inherit;background:#0b1a2ee6;border:1px solid #6f93bd88;border-radius:8px;padding:10px 12px}
+button{touch-action:none;user-select:none;-webkit-user-select:none}
+button.on{background:#d8ecff;color:#06121f}
+#key{position:fixed;inset:0;z-index:9;background:#06101d;display:flex;flex-direction:column;justify-content:center;gap:10px;padding:24px}
+#info{position:fixed;left:10px;right:10px;top:calc(62px + env(safe-area-inset-top));white-space:pre-line;text-shadow:0 1px 3px #000;pointer-events:none;z-index:2}
+#modes{position:fixed;left:6px;right:6px;bottom:calc(44px + env(safe-area-inset-bottom));display:flex;gap:5px;justify-content:center;z-index:2}
+#pad{position:fixed;right:10px;bottom:calc(100px + env(safe-area-inset-bottom));display:none;grid-template-columns:repeat(3,54px);gap:6px;z-index:2}
+#pad button{height:54px;padding:0}
+#rain{position:fixed;inset:0;pointer-events:none;display:none;background:radial-gradient(1px 9px at 10px 20px,#dfefffcc 60%,#0000) 0 0/47px 71px;animation:r .7s linear infinite}
+@keyframes r{to{background-position:0 710px}}
+</style>
+</head>
+<body>
+<div id="g"></div><div id="rain"></div>
+<div id="info"></div>
+<div id="pad">
+<button data-k="e">Up</button><button data-k="w">▲</button><button data-k="shift">Fast</button>
+<button data-k="a">◀</button><button data-k="s">▼</button><button data-k="d">▶</button>
+<button data-k="q">Down</button>
+</div>
+<div id="modes"><button data-m="space" class="on">Globe</button><button data-m="walk">Walk</button><button data-m="drive">Drive</button><button data-m="fly">Fly</button><button id="hd">Sharp</button></div>
+<div id="key">
+<b>Paste your Cesium ion access token</b>
+<input id="tok" type="password" autocomplete="off" placeholder="Access token">
+<button id="start">Start</button>
+<div id="msg">It is saved only in this browser.</div>
+</div>
+<script>
+const $=id=>document.getElementById(id),say=t=>$('msg').textContent=t;
+try{$('tok').value=localStorage.getItem('ionToken')||'';}catch(e){}
+let started=false;
+$('start').onclick=async()=>{
+  if(started)return;
+  const token=$('tok').value.trim();
+  if(!window.Cesium)return say('Cesium did not load. Check your internet and reload.');
+  if(!/^https?:$/.test(location.protocol))return say('Host this file online first (for example GitHub Pages). It cannot run from phone storage.');
+  if(!token)return say('Paste your token first.');
+  started=true;say('Loading Earth…');
+  try{await start(token);try{localStorage.setItem('ionToken',token);}catch(e){}$('key').style.display='none';}
+  catch(e){say('Could not start: '+(e.message||e.statusCode||e)+'. Check the token, then reload.');}
+};
+
+async function start(token){
+const C=Cesium;C.Ion.defaultAccessToken=token;
+await C.IonResource.fromAssetId(1);
+const v=new C.Viewer('g',{geocoder:C.IonGeocodeProviderType.GOOGLE,animation:false,timeline:false,baseLayerPicker:false,
+  homeButton:false,sceneModePicker:false,navigationHelpButton:false,fullscreenButton:false,selectionIndicator:false,infoBox:false});
+const scene=v.scene,cam=v.camera,globe=scene.globe,ctl=scene.screenSpaceCameraController;
+v.resolutionScale=Math.min(devicePixelRatio,1.5)/devicePixelRatio;
+
+// Google photo-scanned world, with Cesium terrain and buildings as backup
+let tiles,google=true,note='';
+try{
+  tiles=await C.Cesium3DTileset.fromIonAssetId(2275207,{maximumScreenSpaceError:24,showCreditsOnScreen:true});
+  scene.primitives.add(tiles);globe.show=false;
+}catch(e){
+  google=false;note='Google 3D is unavailable, using Cesium terrain.';
+  v.terrainProvider=await C.createWorldTerrainAsync({requestWaterMask:true,requestVertexNormals:true});
+  tiles=scene.primitives.add(await C.createOsmBuildingsAsync());
+}
+
+let truck=null;
+C.Model.fromGltfAsync({url:'https://cdn.jsdelivr.net/gh/CesiumGS/cesium@1.130/Apps/SampleData/models/CesiumMilkTruck/CesiumMilkTruck.glb',show:false})
+  .then(m=>truck=scene.primitives.add(m)).catch(()=>note='The truck model did not load.');
+
+let mode='space',lat=25.197,lon=55.274,alt=2e7,target=2e7,head=0,pitch=-.05,yaw=0,vel=0,ground=0,slope=0,wall=false,sampleAt=0,weather=null,wAt=0;
+cam.setView({destination:C.Cartesian3.fromDegrees(lon,lat,2e7)});
+const keys={},deg=C.Math.toDegrees,rad=C.Math.toRadians,clamp=C.Math.clamp;
+
+function setMode(m){
+  if(m!=='space'&&mode==='space'){
+    const c=scene.canvas,hit=cam.pickEllipsoid(new C.Cartesian2(c.clientWidth/2,c.clientHeight/2));
+    if(hit){const g=C.Cartographic.fromCartesian(hit);lat=deg(g.latitude);lon=deg(g.longitude);}
+    alt=Math.max(cam.positionCartographic.height,200);head=cam.heading;ground=0;
+  }
+  const was=mode;mode=m;vel=yaw=0;wall=false;wAt=0;
+  document.querySelectorAll('[data-m]').forEach(b=>b.classList.toggle('on',b.dataset.m===m));
+  const play=m!=='space';
+  ctl.enableInputs=!play;$('pad').style.display=play?'grid':'none';
+  document.querySelectorAll('[data-k=e],[data-k=q]').forEach(b=>b.style.visibility=m==='fly'?'visible':'hidden');
+  target={space:2e7,walk:2,drive:4,fly:300}[m];pitch=m==='fly'?-.3:-.03;
+  for(const k in keys)keys[k]=false;
+  if(!play&&was!=='space')cam.flyTo({destination:C.Cartesian3.fromDegrees(lon,lat,2e7),duration:3});
+}
+document.querySelectorAll('[data-m]').forEach(b=>b.onclick=()=>setMode(b.dataset.m));
+v.geocoder.viewModel.search.beforeExecute.addEventListener(()=>{if(mode!=='space'){mode='space';setMode('space');}});
+$('hd').onclick=()=>{const on=$('hd').classList.toggle('on');tiles.maximumScreenSpaceError=on?10:24;};
+
+document.querySelectorAll('[data-k]').forEach(b=>{
+  b.onpointerdown=e=>{e.preventDefault();b.setPointerCapture(e.pointerId);keys[b.dataset.k]=true;};
+  b.onpointerup=b.onpointercancel=b.onlostpointercapture=()=>keys[b.dataset.k]=false;
+  b.oncontextmenu=e=>e.preventDefault();
+});
+addEventListener('keydown',e=>{if(e.target.tagName!=='INPUT')keys[e.key.toLowerCase()]=true;});
+addEventListener('keyup',e=>keys[e.key.toLowerCase()]=false);
+let drag=null;
+scene.canvas.addEventListener('pointerdown',e=>drag={x:e.clientX,y:e.clientY,id:e.pointerId});
+addEventListener('pointermove',e=>{
+  if(!drag||e.pointerId!==drag.id||mode==='space')return;
+  const dx=(e.clientX-drag.x)*.005;
+  if(mode==='drive')yaw+=dx;else head+=dx;
+  pitch=clamp(pitch-(e.clientY-drag.y)*.004,-1.4,1.2);
+  drag.x=e.clientX;drag.y=e.clientY;
+});
+addEventListener('pointerup',()=>drag=null);
+addEventListener('pointercancel',()=>drag=null);
+
+// Live data
+const clouds=scene.primitives.add(new C.CloudCollection());
+async function getWeather(){
+  wAt=performance.now()+600000;
+  try{
+    const r=await fetch(`https://api.open-meteo.com/v1/forecast?latitude=${lat}&longitude=${lon}&current=temperature_2m,weather_code,wind_speed_10m,cloud_cover`);
+    weather=r.ok?(await r.json()).current:null;
+  }catch(e){weather=null;}
+  clouds.removeAll();
+  if(!weather)return;
+  for(let i=0;i<weather.cloud_cover*.3;i++){
+    const s=500+Math.random()*700;
+    clouds.add({position:C.Cartesian3.fromDegrees(lon+(Math.random()-.5)*.1,lat+(Math.random()-.5)*.1,ground+900+Math.random()*500),
+      scale:new C.Cartesian2(s,s*.4),maximumSize:new C.Cartesian3(30,14,18),slice:.35});
+  }
+}
+fetch('https://earthquake.usgs.gov/earthquakes/feed/v1.0/summary/4.5_day.geojson').then(r=>r.json()).then(j=>j.features.forEach(f=>
+  v.entities.add({position:C.Cartesian3.fromDegrees(f.geometry.coordinates[0],f.geometry.coordinates[1],15000),
+    point:{pixelSize:6,color:C.Color.ORANGERED,distanceDisplayCondition:new C.DistanceDisplayCondition(5e5,1e8)}}))).catch(()=>{});
+
+const ahead=m=>[lat+m*Math.cos(head)/111320,lon+m*Math.sin(head)/111320/Math.cos(rad(lat))];
+const heightAt=(la,lo)=>scene.sampleHeightSupported?scene.sampleHeight(C.Cartographic.fromDegrees(lo,la),truck?[truck]:[]):undefined;
+let last=performance.now();
+scene.preUpdate.addEventListener(()=>{
+  const now=performance.now(),dt=Math.min((now-last)/1000,.05);last=now;
+  $('rain').style.display=mode!=='space'&&weather&&weather.weather_code>=51&&alt<3000?'block':'none';
+  if(truck)truck.show=mode==='drive'&&alt<500;
+  if(mode==='space'){$('info').textContent=(note?note+'\n':'')+'Spin and pinch the globe, or search. Then pick a mode.';return;}
+  const turn=(keys.d?1:0)-(keys.a?1:0),gas=(keys.w?1:0)-(keys.s?1:0);
+  if(mode==='fly')target=clamp(target*Math.exp(((keys.e?1:0)-(keys.q?1:0))*dt),20,2e7);
+  alt=Math.exp(Math.log(alt)+(Math.log(target)-Math.log(alt))*Math.min(1,dt*2));
+  const landed=alt<target*3+50;
+  // Height samples are costly, so take them 10 times a second
+  if(now>sampleAt){
+    sampleAt=now+100;
+    const here=heightAt(lat,lon);
+    if(here!==undefined){
+      ground=here;wall=false;
+      if(mode!=='fly'&&landed){
+        const dir=vel<0||(mode==='walk'&&gas<0)?-1:1,reach=3+Math.abs(vel)*.15,f=heightAt(...ahead(dir*reach));
+        if(f!==undefined){wall=f-here>1.7?dir:false;slope=wall?0:clamp(Math.atan2(f-here,reach)*dir,-.35,.35);}
+      }
+    }
+  }
+  let move;
+  if(mode==='drive'){
+    vel=clamp((vel+gas*(keys.s&&vel>0?28:12)*dt)*Math.exp(-dt*(gas?.15:1.1)),-10,keys.shift?60:30);
+    head+=turn*dt*1.5*clamp(vel/8,-1,1);yaw*=Math.exp(-dt*Math.min(2,Math.abs(vel)*.1));move=vel*dt;
+  }else{head+=turn*dt*1.6;move=gas*(mode==='walk'?5:Math.max(80,alt*.6))*(keys.shift?4:1)*dt;}
+  if(wall&&Math.sign(move)===wall){move=0;vel*=-.25;}
+  if(landed&&move){const p=ahead(move);lat=clamp(p[0],-85,85);lon=((p[1]+540)%360)-180;}
+  if(now>wAt&&landed)getWeather();
+  if(mode==='drive'&&alt<30){
+    const pos=C.Cartesian3.fromDegrees(lon,lat,ground);
+    if(truck)truck.modelMatrix=C.Transforms.headingPitchRollToFixedFrame(pos,new C.HeadingPitchRoll(head-Math.PI/2,slope,0));
+    cam.lookAt(C.Cartesian3.fromDegrees(lon,lat,ground+2),new C.HeadingPitchRange(head+yaw,-.25,14));
+    cam.lookAtTransform(C.Matrix4.IDENTITY);
+  }else{
+    const down=clamp(Math.log10(alt/Math.max(500,target*2))/1.5,0,1);
+    cam.setView({destination:C.Cartesian3.fromDegrees(lon,lat,ground+alt),orientation:{heading:head,pitch:pitch+(-1.55-pitch)*down,roll:0}});
+  }
+  let s=`${lat.toFixed(4)}, ${lon.toFixed(4)}`;
+  if(mode==='drive')s+=`\n${Math.round(Math.abs(vel)*3.6)} km/h`;
+  if(weather)s+=`\n${weather.temperature_2m}°C, wind ${weather.wind_speed_10m} km/h`;
+  $('info').textContent=(note?note+'\n':'')+s;
+});
+}
+</script>
+</body>
+</html>
